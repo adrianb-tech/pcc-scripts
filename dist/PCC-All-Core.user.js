@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Every facility — PCC Core (tiles & gather)
-// @version      2.11.19
+// @version      2.11.23
 // @description  The consolidated tile system: gatherer + dashboard + tiles + psychiatry in ONE script. One resident identity (the kernel), one boot ladder, one record. Replaces the separate Gatherer, Dashboard, More/Less and Psychiatry tab scripts.
 // @downloadURL  https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Core.user.js
 // @updateURL    https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Core.user.js
@@ -9148,6 +9148,41 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				});
 			} catch (e) {}
 		}
+		// Hygiene 2026-12-07 (progressive-slowdown probe): per-patient
+		// cache keys (tmGatherV2:/tmBimsFor:/tmRelFor:) accumulate one
+		// per patient visited and are NEVER pruned. Measured in the rig:
+		// 50 patients / 3.8MB of localStorage does NOT slow the Dash or
+		// form typing — this is NOT the ~20-note slowdown (still
+		// unidentified). But unbounded growth risks the ~5MB localStorage
+		// quota, after which saves fail silently. Cap each prefix at 100
+		// entries, keeping the current patient's. Other patients' entries
+		// are never read except on revisit (loadStored/scopedFeed only
+		// match the current page's chart number), and a pruned revisit
+		// simply re-gathers live — the normal cold path. Runs once per
+		// page load, key strings only, no JSON parsing.
+		var PRUNE_KEEP = 100;
+		function pruneOldPatients() {
+			try {
+				var keep = storeKey || residentKey() || '';
+				var prefixes = ['tmGatherV2:', 'tmBimsFor:', 'tmRelFor:'];
+				for (var pi = 0; pi < prefixes.length; pi++) {
+					var pre = prefixes[pi];
+					var mine = pre + keep;
+					var keys = [];
+					for (var i = 0; i < localStorage.length; i++) {
+						var k = localStorage.key(i);
+						if (k && k.indexOf(pre) === 0) keys.push(k);
+					}
+					if (keys.length <= PRUNE_KEEP) continue;
+					var over = keys.length - PRUNE_KEEP;
+					var removed = 0;
+					for (var j = 0; j < keys.length && removed < over; j++) {
+						if (keys[j] === mine) continue;
+						try { localStorage.removeItem(keys[j]); removed++; } catch (e) {}
+					}
+				}
+			} catch (e) {}
+		}
 		function refreshKey() {
 			try {
 				if (storeKey && storeKey.indexOf("chart:") === 0) return;
@@ -9307,14 +9342,17 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		}
 		var settleOpen = true;
 		var publishCache = { json: null, dirty: true };
+		var lastPublishedNode = null, lastPublishedJson = null;
 		function publish(force) {
 			var node = document.getElementById(NODE_ID);
+			var created = false;
 			if (!node) {
 				node = document.createElement("script");
 				node.type = "application/json";
 				node.id = NODE_ID;
 				node.style.display = "none";
 				(document.body || document.documentElement).appendChild(node);
+				created = true;
 				feedFromPacket();
 			}
 			// Perf 2026-11-09: skip the full JSON.stringify when the
@@ -9325,7 +9363,15 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				publishCache.json = JSON.stringify(packet);
 				publishCache.dirty = false;
 			}
+			// Perf 2026-12-21: unchanged packet — skip rewriting the
+			// (potentially large) packet node and skip the update
+			// event. Consumers compare the node text and no-op on
+			// unchanged text anyway; a changed packet still writes
+			// and dispatches exactly as before.
+			if (!created && node === lastPublishedNode && publishCache.json === lastPublishedJson) return;
 			node.textContent = publishCache.json;
+			lastPublishedNode = node;
+			lastPublishedJson = publishCache.json;
 			if (force || settleOpen) try {
 				document.dispatchEvent(new CustomEvent("tm-gather-update"));
 			} catch (e) {}
@@ -9979,7 +10025,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			if (doc) {
 				line.title = (doc.title || "").slice(0, 40);
 				line.tables = doc.querySelectorAll ? doc.querySelectorAll("table").length : 0;
-				line.bytes = doc.documentElement ? (doc.documentElement.outerHTML || "").length : 0;
+				// Perf 2026-12-21: no outerHTML serialization of the
+				// whole fetched document just for a diagnostic byte
+				// count (assessments list alone is ~2.3 MB).
 			}
 			fetchLog.push(line);
 			if (fetchLog.length > 14) fetchLog.shift();
@@ -9988,9 +10036,10 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		}
 		function fetchDoc(url) {
 			var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+			var abortTimer = null;
 			if (ctl) {
 				controllers.push(ctl);
-				setTimeout(function() {
+				abortTimer = setTimeout(function() {
 					try {
 						ctl.abort();
 					} catch (e) {}
@@ -10003,6 +10052,15 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				return r.text();
 			}).then(function(html) {
 				return new DOMParser().parseFromString(html, "text/html");
+			}).finally(function() {
+				// Perf 2026-12-21: completed controllers used to pile
+				// up for the life of the page; drop each one as its
+				// fetch settles (abortFetches only needs live ones).
+				if (abortTimer) clearTimeout(abortTimer);
+				if (ctl) {
+					var ci = controllers.indexOf(ctl);
+					if (ci !== -1) controllers.splice(ci, 1);
+				}
 			});
 		}
 		var fedSent = {};
@@ -10128,6 +10186,17 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			});
 		}
 		var lastFetchAt = 0;
+		// Perf 2026-12-21 (multi-second clicks): a fetch round used
+		// to restart every 4s on any click while stops stayed
+		// unlanded — up to 8 full PCC pages per click, forever,
+		// queuing his own navigation behind script fetches (6
+		// connections/host). Now: never overlap rounds, and cap
+		// attempts per job per page load. A stop that has not
+		// landed in 3 rounds on this page will not land on the
+		// 4th identical fetch; the next page retries fresh.
+		var fetchRoundInFlight = false;
+		var fetchAttempts = {};
+		var FETCH_ATTEMPT_CAP = 3;
 		function allTypesUrl(u) {
 			if (!u) return u;
 			function setParam(url, name, val) {
@@ -10146,15 +10215,22 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		function gatherFetches() {
 			refreshKey();
 			if (stopped) return;
+			if (fetchRoundInFlight) return;
 			var now = Date.now();
 			if (now - lastFetchAt < 4e3) return;
+			// Post-settle (click-triggered) retries of unlanded
+			// stops run at most every 15s, not on every click.
+			// The load ladder (settle window) is unchanged.
+			if (!settleOpen && lastFetchAt && now - lastFetchAt < 15e3) return;
 			var urls = discoverUrls();
 			var jobs = [];
 			function add(key, url, fn, stops) {
 				if (!url) return;
+				if ((fetchAttempts[key] || 0) >= FETCH_ATTEMPT_CAP) return;
 				if (!stops.some(function(s) {
 					return packet.stops[s].status !== "landed";
 				})) return;
+				fetchAttempts[key] = (fetchAttempts[key] || 0) + 1;
 				jobs.push(fetchDoc(url).then(function(doc) {
 					noteFetch(key, url, doc);
 					if (!stopped) {
@@ -10166,18 +10242,20 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				}));
 			}
 			var assessListUrl = allTypesUrl(urls.assess);
+			// Perf 2026-12-21: ownnotes and bims used to fetch the
+			// SAME all-types assessments list twice in parallel
+			// (the largest page PCC serves, ~2.3 MB / ~27k nodes).
+			// parseAssessmentsThenChain already chains BIMS from
+			// the same document — one fetch serves both stops.
 			add("assess", assessListUrl, function(doc) {
 				parseAssessmentsThenChain(doc, assessListUrl);
-			}, ["ownnotes"]);
-			add("assessbims", assessListUrl, function(doc) {
-				chainBimsFromList(doc, assessListUrl);
-			}, ["bims"]);
+			}, ["ownnotes", "bims"]);
 			add("profile", urls.profile, parseProfile, ["relations"]);
 			add("results", urls.results, parseResults, ["labs"]);
 			add("orders", urls.orders, parseOrders, ["orders"]);
 			add("weights", urls.weights, parseWeights, ["weights"]);
 			add("notes", notesUrl(urls), parseNotesPage, ["diagnoses", "behaviors"]);
-			if (!(packet.stops.header.medsList || packet.stops.dashmeds && packet.stops.dashmeds.status === "landed")) {
+			if (!(packet.stops.header.medsList || packet.stops.dashmeds && packet.stops.dashmeds.status === "landed") && (fetchAttempts.dashmeds || 0) < FETCH_ATTEMPT_CAP) {
 				var eid = null;
 				var dashLink = document.querySelector("a[href*=\"cp_residentdashboard.jsp?ESOLclientid=\"]");
 				if (dashLink) {
@@ -10207,7 +10285,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					if (/cp_residentdashboard\.jsp/.test(window.top.location.href)) shellUrl = window.top.location.href;
 				} catch (e) {}
 				if (!shellUrl && eid) shellUrl = location.origin + "/admin/client/cp_residentdashboard.jsp?ESOLclientid=" + eid;
-				if (eid || shellUrl) jobs.push((function() {
+				if (eid || shellUrl) { fetchAttempts.dashmeds = (fetchAttempts.dashmeds || 0) + 1; jobs.push((function() {
 					function curateAndLand(medDoc, tag) {
 						if (stopped || !medDoc) return false;
 						var hasFn = typeof window.__tmDashCurateMeds === "function";
@@ -10266,11 +10344,12 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					}).catch(function() {
 						return shellHop();
 					});
-				})());
+				})()); }
 			}
 			if (jobs.length) {
 				lastFetchAt = now;
-				Promise.allSettled(jobs);
+				fetchRoundInFlight = true;
+				Promise.allSettled(jobs).then(function() { fetchRoundInFlight = false; });
 			}
 		}
 		function abortFetches() {
@@ -10328,12 +10407,29 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		}, true);
 		loadStored();
 		clearStaleFillKeys();
+		pruneOldPatients();
 		if (packet.stops.relations.status === "landed") feedEvent({ rel: packet.stops.relations.summary });
 		if (packet.stops.bims.status === "landed") feedBimsTile(packet.stops.bims);
 		// Perf/robustness 2026-11-09: a throwing gather (e.g. fetch
 	// unavailable) used to abort this callback before the settle block,
 	// leaving settleOpen true forever — every later publish re-ran the
 	// full pull/build path. Each gather is now individually guarded.
+		// REVERT 2.11.21 (2026-12-07): 2.11.20 moved the settle to 1500ms
+		// (rungs [0,500,1000,1500]) for a real speed gain (~3985ms ->
+		// ~2940ms time-to-information), but it raised the KEYS.7/KEYS.8
+		// failure rate from ~1-in-5 to ~3-in-4. Root cause, proven by
+		// probe: Pages' re-arm tick submits the form and navigates, and
+		// the faster ladder shifts the phasing so the tick lands in the
+		// window between the rig's gotoListPage return and the '1' press;
+		// the press then hits a fresh doc with no BP Keys injected (the
+		// rig injects manually; live Tampermonkey re-injects on every
+		// navigation, so this is a rig-gate sensitivity, not a live
+		// break — but the gate is the gate). A [0,600,1500] settle-1500
+		// variant still failed 1-in-3, so no ladder revision keeps both
+		// the gain and a reliable gate. Restoring the 2.11.19 ladder.
+		// NOTE: 2.11.19 itself fails KEYS.7/KEYS.8 ~1-in-5 for the same
+		// reason (pre-existing flake); the durable fix is in the rig
+		// (re-inject after gotoListPage), not in Core.
 		window.__tmCore.ladder(function(ms) {
 			try { gatherPage(); } catch (e) {}
 			try { gatherFetches(); } catch (e) {}
