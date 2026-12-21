@@ -1,5 +1,5 @@
 // ==UserScript==
-// @version 1.39
+// @version 1.40
 // @updateURL https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-Boro-Park-Consult-defaults.user.js
 // @downloadURL https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-Boro-Park-Consult-defaults.user.js
 // @name         Boro Park — Consult form defaults
@@ -12,14 +12,24 @@
 (function () {
     'use strict';
 
+    // Perf 2026-12-21: cache definitive verdicts — the facility
+    // cannot change without navigation, but this read innerText
+    // of top+opener+self (layout-forcing) on every 300ms poll
+    // tick and every defaults pass, in every frame, at every
+    // facility. An inconclusive read (footer not rendered
+    // yet) is never cached.
+    var facCache = null;
     function isBoroPark() {
+        if (facCache !== null) return facCache;
         try {
             var topDoc = window.top ? window.top.document : document;
             var openerDoc = window.opener ? window.opener.document : null;
             var text = (topDoc.body ? topDoc.body.innerText : '') +
                        ' ' + (openerDoc && openerDoc.body ? openerDoc.body.innerText : '') +
                        ' ' + (document.body ? document.body.innerText : '');
-            return /boro\s*park/i.test(text);
+            if (/boro\s*park/i.test(text)) { facCache = true; return true; }
+            if (/bedford|crown\s*heights|saints\s*joachim|joachim\s*(&|and)\s*anne|downtown\s*brooklyn/i.test(text)) { facCache = false; return false; }
+            return false;
         } catch (e) {
             return true;
         }
