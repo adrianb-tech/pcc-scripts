@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Every facility — PCC Core (tiles & gather)
-// @version      2.11.24
+// @version      2.11.25
 // @description  The consolidated tile system: gatherer + dashboard + tiles + psychiatry in ONE script. One resident identity (the kernel), one boot ladder, one record. Replaces the separate Gatherer, Dashboard, More/Less and Psychiatry tab scripts.
 // @downloadURL  https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Core.user.js
 // @updateURL    https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Core.user.js
@@ -12073,11 +12073,32 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			document.getElementById(ROW_ID);
 			if (!d) return;
 			try {
+				// BIMS red depends on new/readmission/follow-up. The
+				// Readmission flag already publishes that classification;
+				// carry it in the tile packet only when its chart number
+				// and re-entry date match this resident. Its "ok" verdict
+				// is the follow-up case. No classification is guessed.
+				var tileClassification = (function() {
+					try {
+						var bx = document.getElementById("tmReadmitBox");
+						if (bx && bx.__mode === "alert") return "readmit";
+						var verdict = JSON.parse(localStorage.getItem("tmReadmitVerdict") || "null");
+						var reentry = d.admReentry || ((d.admission || "").match(/\d{1,2}\/\d{1,2}\/\d{2,4}/) || [])[0] || "";
+						if (verdict && verdict.id && verdict.id === chartNumMatch() && reentry && verdict.reentry === reentry) {
+							if (verdict.verdict === "new" || verdict.verdict === "readmit") return verdict.verdict;
+							if (verdict.verdict === "ok") return "followup";
+						}
+					} catch (e) {}
+					return null;
+				})();
 				var chartVals = [
 					d.ageSex || "",
 					d.allergies || "",
 					d.medsFill !== null && d.medsFill !== void 0 ? d.medsFill : d.meds || "",
-					d.rel || ""
+					d.rel || "",
+					d.bims || "",
+					tileClassification || "",
+					d.admReentry || ""
 				].join("|");
 				if (window.__tmChartLast !== chartVals || Date.now() - (window.__tmChartTs || 0) > 2e4) {
 					window.__tmChartLast = chartVals;
@@ -12100,14 +12121,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 							} catch (e) {}
 							return null;
 						})(),
-						readmit: (function() {
-							try {
-								var bx = document.getElementById("tmReadmitBox");
-								return !!(bx && bx.__mode === "alert");
-							} catch (e) {
-								return false;
-							}
-						})(),
+						readmit: tileClassification === "readmit",
+						classification: tileClassification,
+						reentry: d.admReentry || null,
 						dx: d.dx || null,
 						key: chartNumMatch() || null,
 						clientId: chartClientId(),
@@ -13629,7 +13645,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				if (y < 100) y += 2e3;
 				return new Date(y, +p[0] - 1, +p[1]);
 			};
-			var noteLatest = null, noteLatestVal = null;
+			var noteLatest = null, noteLatestVal = null, noteBimsNA = false;
 			var blines = txt.split("\n");
 			var bScoreRe = /^\s*\d{1,2}\s+on\s+\d{1,2}\/\d{1,2}\/\d{2,4}\s*$/;
 			var bXxRe = /^\s*(?:\d{1,2}|xx)\s+on\s+xx\s*$/i;
@@ -13645,6 +13661,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					bj++;
 				}
 				var scan = scanLines.join("\n");
+				if (/\bBIMS\b[^\n]*\bNA\b/i.test(scan) || /^\s*NA\s*$/im.test(scan)) noteBimsNA = true;
 				var re2 = /(\d{1,2})\s+on\s+(\d{1,2}\/\d{1,2}\/\d{2,4})/g, mm;
 				while (mm = re2.exec(scan)) {
 					var dt = parseD(mm[2]);
@@ -13654,8 +13671,6 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					}
 				}
 			}
-			var sixAgo = new Date();
-			sixAgo.setMonth(sixAgo.getMonth() - 6);
 			var chartBimsVal = null, chartBimsDate = null;
 			if (chart.bims) {
 				var cbm = String(chart.bims).match(/^\s*(\d{1,2})\b/);
@@ -13663,21 +13678,34 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				var cbd = String(chart.bims).match(/on\s+(\d{1,2}\/\d{1,2}\/\d{2,4})/);
 				if (cbd) chartBimsDate = parseD(cbd[1]);
 			}
+			// BIMS red rule (his, 2026-12-21; all facilities):
+			// NEW stays red until a dated BIMS (or BIMS NA) is in his note.
+			// READMISSION is red only when his note has no BIMS
+			// within the past 3 months. FOLLOW-UP is red only when
+			// his note has no BIMS in the current calendar year,
+			// unless the latest known score is 99 or 0 (stop
+			// testing). Recency stays anchored to his note, as the
+			// prior verdict was; a chart score not yet in the note
+			// is still an update owed. Unknown classification uses
+			// the follow-up branch, matching the old non-readmission
+			// default; the packet/publish path supplies the flag's
+			// validated classification in normal Forms -> note flow.
 			var noteStop = noteLatestVal === 0 || noteLatestVal === 99;
 			var chartStop = chartBimsVal === 0 || chartBimsVal === 99;
-			if (noteLatest && chartBimsDate && noteLatest >= chartBimsDate) v.bims = false;
-			else if (chartStop) v.bims = true;
-			else if (noteStop && chartBimsVal === null) v.bims = false;
-			else v.bims = !noteLatest || noteLatest < sixAgo;
-			if (!v.bims && chart.readmit && chart.bims && chart.bimsPrev) {
-				var cn = String(chart.bims).match(/on\s+(\d{1,2}\/\d{1,2}\/\d{2,4})/);
-				var cp = String(chart.bimsPrev).match(/on\s+(\d{1,2}\/\d{1,2}\/\d{2,4})/);
-				if (cn && cp) {
-					var newest = parseD(cn[1]), prev = parseD(cp[1]);
-					var winStart = new Date(newest);
-					winStart.setMonth(winStart.getMonth() - 6);
-					if (prev < winStart) v.bims = true;
-				}
+			var latestKnownStop = !!(noteLatest && (!chartBimsDate || noteLatest >= chartBimsDate) && noteStop) ||
+				!!(chartBimsDate && (!noteLatest || chartBimsDate >= noteLatest) && chartStop);
+			var bimsClass = chart.classification;
+			if (bimsClass === "ok") bimsClass = "followup";
+			if (chart.readmit) bimsClass = "readmit";
+			if (bimsClass !== "new" && bimsClass !== "readmit" && bimsClass !== "followup") bimsClass = "followup";
+			var today = new Date();
+			if (bimsClass === "new") {
+				v.bims = !noteLatest && !noteBimsNA;
+			} else if (bimsClass === "readmit") {
+				var threeMonthsAgo = new Date(today.getFullYear(), today.getMonth() - 3, today.getDate());
+				v.bims = !noteLatest || noteLatest < threeMonthsAgo;
+			} else {
+				v.bims = !latestKnownStop && (!noteLatest || noteLatest.getFullYear() !== today.getFullYear());
 			}
 			if (chart.dx) {
 				var dsec = null;
@@ -13781,6 +13809,22 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				return;
 			}
 			var mf = findMedsField(field);
+			// The classification is computed on the Forms list, which
+			// may happen after the Dash packet was written. Fill it
+			// from the flag's existing verdict record when the packet
+			// lacks it, validated by chart number and, when present,
+			// re-entry date. This reads existing storage; it adds none.
+			if (chart.classification !== "new" && chart.classification !== "readmit" && chart.classification !== "followup") {
+				try {
+					var classVerdict = JSON.parse(localStorage.getItem("tmReadmitVerdict") || "null");
+					if (classVerdict && chart.key && classVerdict.id === chart.key &&
+						(!chart.reentry || classVerdict.reentry === chart.reentry)) {
+						if (classVerdict.verdict === "new" || classVerdict.verdict === "readmit") chart.classification = classVerdict.verdict;
+						else if (classVerdict.verdict === "ok") chart.classification = "followup";
+						if (chart.classification === "readmit") chart.readmit = true;
+					}
+				} catch (e) {}
+			}
 			var v = tileVerdicts(txt, mf ? mf.value || "" : null, chart);
 			var evalEl = document.querySelector("input[name=\"Cust_A_A\"]:checked");
 			if (!!!(evalEl && String(evalEl.value) === "1")) {
