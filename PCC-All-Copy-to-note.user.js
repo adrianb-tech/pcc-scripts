@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Every facility — Copy to note
-// @version      1.28
+// @version      1.29
 // @updateURL    https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Copy-to-note.user.js
 // @downloadURL  https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Copy-to-note.user.js
 // @match        https://*.pointclickcare.com/*
@@ -591,12 +591,12 @@
     return v;
   }
 
-  var tileWarnPublished = false, tileWarnLast = '', tileWarnTs = 0, weHoldOpen = false, openChain = false;
+  var tileWarnPublished = false, tileWarnLast = '', tileWarnTs = 0, weHoldOpen = false, openChain = false, noteOpenStampAt = 0;
   function clearTileWarn() {
     // Only the document that proved the note open may
     // un-prove it (his rule, 2026-10-19): instances in
     // other windows never erase the form window's proof.
-    if (weHoldOpen) { try { localStorage.removeItem('tmNoteOpen'); } catch (e) {} weHoldOpen = false; }
+    if (weHoldOpen) { try { localStorage.removeItem('tmNoteOpen'); } catch (e) {} weHoldOpen = false; noteOpenStampAt = 0; }
     // tmTileWarn is CORE's record now (v1.17, 2026-10-23):
     // this script no longer writes or clears it - see
     // publishTileWarn below for why.
@@ -636,7 +636,14 @@
     // the open-proof, and the chain stops. The dashboard
     // row paints red only while a fresh open-proof
     // exists: no open note, no red tiles - ever.
-    try { localStorage.setItem('tmNoteOpen', JSON.stringify({ ts: Date.now() })); } catch (e) {}
+    // Perf 2026-12-21: stamp at most every 5s. Core accepts
+    // the proof for 75s and the heartbeat chain below re-runs
+    // every 15s, so typing/click checks no longer write (and
+    // fan a storage event out to every frame) on every pass.
+    if (Date.now() - noteOpenStampAt > 5000) {
+      noteOpenStampAt = Date.now();
+      try { localStorage.setItem('tmNoteOpen', JSON.stringify({ ts: noteOpenStampAt })); } catch (e) {}
+    }
     weHoldOpen = true;
     if (!openChain) {
       openChain = true;
@@ -965,7 +972,18 @@
     checkPending = true;
     setTimeout(function () { checkPending = false; try { checkAndApply(); } catch (e) {} }, ms);
   }
-  window.addEventListener('storage', function () { scheduleCheck(60); });
+  // Perf 2026-12-21: this used to run checkAndApply on EVERY
+  // localStorage write from any frame (tmRowPing per click,
+  // tmGatherV2 per land, tmNoteOpen heartbeat, ...) — and
+  // checkAndApply writes tmNoteOpen, which triggered the same
+  // check in every other frame. Only the keys this script
+  // actually consumes can change its outcome: the six fill
+  // queues and Core's tmTileChart basis record.
+  window.addEventListener('storage', function (e) {
+    var k = e && e.key;
+    if (!k) { scheduleCheck(60); return; }   // clear() — recheck
+    if (k === 'tmTileChart' || /^pccFill(AgeSex|Allergies|PsychMeds|Relationships|Bims|Diagnoses)$/.test(k)) scheduleCheck(60);
+  });
   // 2026-11-11 (v1.24): Core's queueCopy dispatches this in the SAME
   // document right after writing a queue (tile click / G). Storage
   // events do not fire in the originating document, so without this a
