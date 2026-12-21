@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Every facility — PCC Core (tiles & gather)
-// @version      2.11.23
+// @version      2.11.24
 // @description  The consolidated tile system: gatherer + dashboard + tiles + psychiatry in ONE script. One resident identity (the kernel), one boot ladder, one record. Replaces the separate Gatherer, Dashboard, More/Less and Psychiatry tab scripts.
 // @downloadURL  https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Core.user.js
 // @updateURL    https://raw.githubusercontent.com/adrianb-tech/pcc-scripts/main/PCC-All-Core.user.js
@@ -7468,6 +7468,11 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 			return !d || doc.defaultView.getComputedStyle(d).display === "none";
 		}
 		function findExpander(doc, r) {
+			// PCC's real med-row expander is a.plussign.row_toggle. Prefer it
+			// over the heuristic below, which can click an unrelated empty
+			// pointer icon earlier in the same cell and leave the med closed.
+			var toggle = r.querySelector("a.row_toggle, .row_toggle");
+			if (toggle) return toggle;
 			var cell = null, best = -1;
 			for (var c = 0; c < Math.min(3, r.cells.length); c++) {
 				var len = r.cells[c].innerText.trim().length;
@@ -7756,9 +7761,9 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 		}
 		function sortMeds(doc) {
 			var tbody = doc.querySelector("table.scrollTable > tbody");
-			if (!tbody) return;
+			if (!tbody) return 0;
 			var groups = getMedGroups(tbody);
-			if (!groups.length) return;
+			if (!groups.length) return 0;
 			var on = isOn("pccPsychFirst");
 			tbody.__po = tbody.__po || 0;
 			var psychOnly = 0, tier2c = 0, tier2u = 0, painCount = 0;
@@ -7783,7 +7788,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 					tbody.appendChild(r);
 				});
 			});
-			var noExp = 0;
+			var noExp = 0, pendingOpen = 0;
 			if (on) groups.forEach(function(g) {
 				var isPsychTier = g.tier <= 1;
 				if (!isPsychTier && (g.tier > 1 && !g.listed || !isCollapsed(doc, g))) return;
@@ -7792,9 +7797,17 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				if (!isPsychTier && !shouldOpen(doc, key)) return;
 				var x = findExpander(doc, g.rows[0]);
 				if (x) {
-					noteOpened(doc, key);
 					x.click();
-				} else noExp++;
+					// A click before PCC binds its toggle handler is a no-op.
+					// Only record success once the detail row is actually
+					// open; otherwise report pending so fit() does not mark
+					// this frame processed and the existing ladder retries.
+					if (isCollapsed(doc, g)) pendingOpen++;
+					else noteOpened(doc, key);
+				} else {
+					noExp++;
+					pendingOpen++;
+				}
 			});
 			paintMedRows(doc, groups, sorted, on);
 			if (!tbody.__tmBorderWatch) {
@@ -7943,6 +7956,7 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 				plantBoxes(doc);
 				tidyMedsTop(doc);
 			}
+			return pendingOpen;
 		}
 		var LAB_BOX_CSS = "flex:0 0 calc(50% - 4px);width:calc(50% - 4px);box-sizing:border-box;padding:6px 10px;font-size:13px;border:1px solid #1d4ed8;background:#eff6ff;overflow-wrap:anywhere;";
 		var WARN_BOX_CSS = "flex:0 0 calc(50% - 4px);width:calc(50% - 4px);box-sizing:border-box;padding:6px 10px;font-size:13px;border:1px solid #991b1b;background:#fef2f2;overflow-wrap:anywhere;";
@@ -8601,13 +8615,18 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
 						pullBoxes(doc);
 						untidyMedsTop(doc);
 					}
-					if (isMeds) sortMeds(doc);
+					var pendingOpen = 0;
+					if (isMeds) pendingOpen = sortMeds(doc) || 0;
 					else sortDx(doc);
 					expand(doc);
 					var h = Math.ceil(contentBottom(doc)) + 30;
 					if (h > 80 && Math.abs(h - f.offsetHeight) > 5) f.style.height = h + "px";
 					unclipParents(f);
-					if (sig) processedSig[f.id] = sig;
+					// The signature is rows+text, which does not change when a
+					// detail row opens. If an eligible med is still closed,
+					// leave the frame unprocessed so the next existing ladder
+					// pass retries instead of being signature-skipped forever.
+					if (sig && !pendingOpen) processedSig[f.id] = sig;
 				} catch (e) {}
 			});
 			orderMicaDash();
